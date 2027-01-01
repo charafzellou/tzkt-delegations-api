@@ -1,0 +1,41 @@
+name: Compose stack
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the Makefile
+        run: make -n install run stop clean-logs nuke
+      - name: Write a throwaway .env
+        run: |
+          cat > .env <<EOT
+          API_PORT=3000
+          POSTGRES_HOST=postgres
+          POSTGRES_PORT=5432
+          POSTGRES_USERNAME=appuser
+          POSTGRES_PASSWORD=$(openssl rand -hex 16)
+          POSTGRES_DB=tzktdelegations
+          PGA_PORT=5050
+          PGA_USERNAME=admin@example.com
+          PGA_PASSWORD=$(openssl rand -hex 16)
+          EOT
+      - name: Wait for PostgreSQL to be healthy
+        run: docker compose up -d --wait --wait-timeout 120 postgres
+      - name: Start the API
+        # --no-deps leaves the indexer out, so the job does not call TzKT.
+        run: |
+          docker compose up -d --build --no-deps api
+          curl --retry 60 --retry-delay 3 --retry-all-errors --max-time 10 -s -o /dev/null http://localhost:3000/
+      - name: Show logs
+        if: always()
+        run: docker compose logs

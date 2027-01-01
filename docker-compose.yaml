@@ -12,16 +12,17 @@ services:
       test:
         [
           "CMD-SHELL",
-          "POSTGRES_isready --dbname=tzktdelegations --username=appuser"
+          "pg_isready --dbname=$$POSTGRES_DB --username=$$POSTGRES_USER"
         ]
-      interval: 30s
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
   pgadmin:
     image: dpage/pgadmin4:7.4
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
     ports:
       - ${PGA_PORT:-changeme}:${PGA_PORT:-changeme}
@@ -38,8 +39,9 @@ services:
       context: .
       dockerfile: Dockerfile.indexer
     depends_on:
-      - postgres
-    restart: no
+      postgres:
+        condition: service_healthy
+    restart: on-failure
     volumes:
         - ./app/indexer/logs/:/app/indexer/logs/
     environment:
@@ -54,8 +56,10 @@ services:
       context: .
       dockerfile: Dockerfile.api
     depends_on:
-      - postgres
-      - indexer
+      postgres:
+        condition: service_healthy
+      indexer:
+        condition: service_started
     ports:
       - ${API_PORT:-changeme}:${API_PORT:-changeme}
     restart: always
