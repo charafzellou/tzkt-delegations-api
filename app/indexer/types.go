@@ -2,7 +2,7 @@ package main
 
 // Define a Delegation struct
 type Delegation struct {
-	Id        int    `json:"id"`
+	Id        int64  `json:"id"`
 	Type      string `json:"type"`
 	Level     int    `json:"level"`
 	Timestamp string `json:"timestamp"`
