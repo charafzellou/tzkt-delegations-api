@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -25,7 +26,13 @@ var (
 	pg_db, pg_db_is_set             = os.LookupEnv("POSTGRES_DB")
 )
 
+var yearPattern = regexp.MustCompile(`^[0-9]{4}$`)
+
 func setLogFile() *os.File {
+	// the directory is not tracked, so a fresh clone does not have it
+	if err := os.MkdirAll("./logs", 0755); err != nil {
+		log.Fatalf("error creating log directory: %v", err)
+	}
 	log_file, err := os.OpenFile("./logs/"+time.Now().String()+".log", os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
 	if err != nil {
 		log.Fatalf("error opening log file: %v", err)
@@ -34,6 +41,15 @@ func setLogFile() *os.File {
 }
 
 func startApiServer(db *sql.DB) {
+	app := newApp(db)
+
+	// Listen on port 3000
+	listenerAddress := fmt.Sprintf(":%s", api_port)
+	log.Printf("Listening on %s\n", listenerAddress)
+	log.Fatal(app.Listen(listenerAddress))
+}
+
+func newApp(db *sql.DB) *fiber.App {
 	app := fiber.New(config)
 	app.Use(recover.New(recover_config))
 	app.Use(logger.New(logger_config))
@@ -46,13 +62,15 @@ func startApiServer(db *sql.DB) {
 		params := c.Queries()
 		log.Printf("Params: %v\n", params)
 		log.Printf("params[\"year\"]: %v\n", params["year"])
-		error := c.JSON(streamDelegations(db, params["year"]))
-		if error != nil {
-			log.Fatalf("Error: %v\n", error)
+		if year := params["year"]; year != "" && !yearPattern.MatchString(year) {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "year must be four digits (YYYY)"})
 		}
-		var result Response
-		result.Data = streamDelegations(db, params["year"])
-		return c.JSON(result)
+		delegations, err := streamDelegations(db, params["year"])
+		if err != nil {
+			log.Printf("Error: %v\n", err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "could not read delegations"})
+		}
+		return c.JSON(Response{Data: delegations})
 	})
 
 	// Setup static files
@@ -63,13 +81,10 @@ func startApiServer(db *sql.DB) {
 		return c.Status(404).SendFile("./frontend/public/404.html")
 	})
 
-	// Listen on port 3000
-	listenerAddress := fmt.Sprintf(":%s", api_port)
-	log.Printf("Listening on %s\n", listenerAddress)
-	log.Fatal(app.Listen(listenerAddress))
+	return app
 }
 
-func streamDelegations(db *sql.DB, requested_year string) []DelegationApi {
+func streamDelegations(db *sql.DB, requested_year string) ([]DelegationApi, error) {
 	// Create a slice of DelegationApi
 	delegations := []DelegationApi{}
 
@@ -77,12 +92,12 @@ func streamDelegations(db *sql.DB, requested_year string) []DelegationApi {
 	var err error
 	// Query the database
 	if requested_year == "" {
-		rows, err = db.Query("SELECT timestamp, amount, sender, level FROM delegations")
+		rows, err = db.Query("SELECT timestamp, amount, sender, level FROM delegations ORDER BY timestamp DESC")
 	} else {
-		rows, err = db.Query("SELECT timestamp, amount, sender, level FROM delegations WHERE EXTRACT(YEAR FROM timestamp) = $1", requested_year)
+		rows, err = db.Query("SELECT timestamp, amount, sender, level FROM delegations WHERE EXTRACT(YEAR FROM timestamp) = $1 ORDER BY timestamp DESC", requested_year)
 	}
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -91,16 +106,16 @@ func streamDelegations(db *sql.DB, requested_year string) []DelegationApi {
 		var delegation DelegationApi
 		err := rows.Scan(&delegation.Timestamp, &delegation.Amount, &delegation.Delegator, &delegation.Block)
 		if err != nil {
-			log.Fatal(err)
+			return nil, err
 		}
 		delegations = append(delegations, delegation)
 	}
 	err = rows.Err()
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 
-	return delegations
+	return delegations, nil
 }
 
 func connectDatabase() *sql.DB {
