@@ -38,9 +38,30 @@ func connectDatabase() *sql.DB {
 	return db
 }
 
+const pageSize = 10000
+
+const pollInterval = 30 * time.Second
+
+var tzktURL = "https://api.tzkt.io"
+
+var httpClient = &http.Client{Timeout: time.Minute}
+
 func initDatabase(db *sql.DB) {
+	// The first schema used the operation hash as primary key, which keeps only
+	// one delegation per operation group. Its rows have no TzKT id, so set the
+	// table aside and index everything again.
+	_, err := db.Exec(`DO $$ BEGIN
+		IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'delegations' AND column_name = 'hash')
+		AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'delegations' AND column_name = 'id') THEN
+			ALTER TABLE delegations RENAME TO delegations_by_hash;
+		END IF;
+	END $$`)
+	if err != nil {
+		log.Fatal("[initDatabase] ", err)
+	}
+
 	// Create the delegations table if it doesn't exist
-	_, err := db.Exec("CREATE TABLE IF NOT EXISTS delegations (hash TEXT PRIMARY KEY, level INT, timestamp TIMESTAMP, sender TEXT, delegate TEXT, amount FLOAT, status TEXT)")
+	_, err = db.Exec("CREATE TABLE IF NOT EXISTS delegations (id BIGINT PRIMARY KEY, hash TEXT, level INT, timestamp TIMESTAMP, sender TEXT, delegate TEXT, amount FLOAT, status TEXT)")
 	if err != nil {
 		log.Fatal("[initDatabase] ", err)
 	} else {
@@ -48,107 +69,75 @@ func initDatabase(db *sql.DB) {
 	}
 }
 
-func getDelegationsCount() int {
-	// Request delegations count from https://api.tzkt.io/v1/operations/drain_delegate/count
-	response, err := http.Get("https://api.tzkt.io/v1/operations/delegations/count")
+// getDelegations returns the next page of delegations after the TzKT id afterID.
+func getDelegations(afterID int64) ([]Delegation, error) {
+	url := fmt.Sprintf("%s/v1/operations/delegations?sort.asc=id&limit=%d&offset.cr=%d", tzktURL, pageSize, afterID)
+	log.Printf("[getDelegations]  URL: %s\n", url)
+	response, err := httpClient.Get(url)
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 	defer response.Body.Close()
 
 	// Print the HTTP Status Code and Status Name
-	log.Println("[getDelegationsCount]  HTTP Response Status: ", response.StatusCode, http.StatusText(response.StatusCode))
+	log.Println("[getDelegations]  HTTP Response Status:", response.StatusCode, http.StatusText(response.StatusCode))
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("TzKT answered %s", response.Status)
+	}
 
 	// Read the response body
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 
-	// Convert the response body to uint
-	var delegationsCount int
-	err = json.Unmarshal(body, &delegationsCount)
-	if err != nil {
-		log.Fatal(err)
-	} else {
-		log.Println("[getDelegationsCount]  DelegationsCount: ", delegationsCount)
-	}
-
-	return delegationsCount
+	// Unmarshal the JSON data
+	var delegations []Delegation
+	err = json.Unmarshal(body, &delegations)
+	return delegations, err
 }
 
-func getDelegations() []Delegation {
-	var delegations []Delegation
-	// Request delegations from https://api.tzkt.io/v1/operations/delegations
-	for i := 0; i < getDelegationsCount(); i += 10000 {
-		// for i := 0; i < 1; i += 10000 {
-		url := fmt.Sprintf("https://api.tzkt.io/v1/operations/delegations?limit=10000&offset=%d", i)
-		// url := fmt.Sprintf("https://api.tzkt.io/v1/operations/delegations?limit=100&offset=%d", i)
-		log.Printf("[getDelegations]  URL: %s\n", url)
-		response, err := http.Get(url)
+func pushDelegations(delegations []Delegation, db *sql.DB) error {
+	// One transaction per page: the highest stored id is then a safe place to resume
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, d := range delegations {
+		_, err := tx.Exec("INSERT INTO delegations (id, hash, level, timestamp, sender, delegate, amount, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING",
+			d.Id, d.Hash, d.Level, d.Timestamp, d.Sender.Address, d.NewDelegate.Address, d.Amount, d.Status)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
-		defer response.Body.Close()
+	}
+	return tx.Commit()
+}
 
-		// Print the HTTP Status Code and Status Name
-		log.Println("[getDelegations]  HTTP Response Status:", response.StatusCode, http.StatusText(response.StatusCode))
+// indexNewDelegations stores everything TzKT has after the last stored delegation.
+func indexNewDelegations(db *sql.DB) error {
+	var lastID int64
+	if err := db.QueryRow("SELECT COALESCE(MAX(id), 0) FROM delegations").Scan(&lastID); err != nil {
+		return err
+	}
 
-		// Read the response body
-		body, err := io.ReadAll(response.Body)
-		if err != nil {
-			log.Fatal(err)
+	for {
+		delegations, err := getDelegations(lastID)
+		if err != nil || len(delegations) == 0 {
+			return err
 		}
-
-		// Unmarshal the JSON data
-		var delegationsResponse []Delegation
-		err = json.Unmarshal(body, &delegationsResponse)
-		if err != nil {
-			log.Fatal(err)
-		} else {
-			log.Println("[getDelegations]  Delegations: ", delegationsResponse)
+		if err := pushDelegations(delegations, db); err != nil {
+			return err
 		}
-
-		delegations = append(delegations, delegationsResponse...)
+		log.Printf("[indexNewDelegations]  Stored %d delegations\n", len(delegations))
+		if len(delegations) < pageSize {
+			return nil
+		}
+		lastID = delegations[len(delegations)-1].Id
 
 		// Sleep for 500 Milliseconds to avoid spamming the API
-		// Tzkt.io has no rate limits currently, but it's better to be safe than sorry
-		// This would be a good place to calculate a proper rate limit if we were using a different API
 		time.Sleep(500 * time.Millisecond)
-	}
-	// fmt.Printf("[getDelegations] Delegations: %v\n", delegations)
-	return delegations
-}
-
-func pushDelegations(delegations []Delegation, db *sql.DB) {
-	fmt.Printf("[pushDelegations] Delegations Count : %d\n", len(delegations))
-	// For each delegation in the delegations array
-	for i := 0; i < len(delegations); i++ {
-		// Check if the delegation already exists in the database
-		var exists bool
-		err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM delegations WHERE hash=" + "'" + delegations[i].Hash + "'" + ")").Scan(&exists)
-		if err != nil {
-			log.Fatal(err)
-		} else {
-			// Insert Delegation into the database
-			if !exists {
-				_, err := db.Exec("INSERT INTO delegations (hash, level, timestamp, sender, delegate, amount, status) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-					delegations[i].Hash,
-					delegations[i].Level,
-					delegations[i].Timestamp,
-					delegations[i].Sender.Address,
-					delegations[i].NewDelegate.Address,
-					delegations[i].Amount,
-					delegations[i].Status)
-				if err != nil {
-					log.Fatal(err)
-				} else {
-					log.Printf("[pushDelegations]  Delegation inserted: %d\n", i)
-				}
-			} else {
-				log.Printf("[pushDelegations]  Delegation already exists: %v\n", delegations[i])
-			}
-		}
 	}
 }
 
@@ -166,13 +155,16 @@ func run() {
 	db := connectDatabase()
 	// Create necessary tables
 	initDatabase(db)
-	//  Get delegations from Tzkt.io
-	delegations := getDelegations()
-	// Push delegations to the database
-	pushDelegations(delegations, db)
-
 	// Close the database connection
 	defer db.Close()
+
+	// Copy the history, then keep polling for new delegations
+	for {
+		if err := indexNewDelegations(db); err != nil {
+			log.Println("[run]  Indexing failed, retrying at the next poll:", err)
+		}
+		time.Sleep(pollInterval)
+	}
 }
 
 func main() {
