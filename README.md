@@ -1,69 +1,100 @@
-# TZKT DELEGATIONS API
+# TzKT delegations API
 
-## Original assignement :
+A Go service that copies Tezos delegation operations from the [TzKT API](https://api.tzkt.io/) into PostgreSQL and serves them over HTTP with [Go Fiber](https://gofiber.io/).
 
-Build a service that :
-- gathers new [delegations](https://opentezos.com/baking/delegating/) made on the Tezos protocol,
-- exposes them through a public API. 
+## Status
 
-The original assignement document can be viewed [here](./docs/ASSIGNEMENT.md).
+A prototype written for an [exercise brief](docs/ASSIGNEMENT.md), not production ready.
 
-## Usage :
-### Using `Docker-compose` :
-Using `Docker-compose`, you can execute the following commands :
+## How it works
 
-```bash
-docker-compose up -d
-```
+- `app/indexer` copies the delegation history from `/v1/operations/delegations` (10,000 per request, ordered by TzKT id, 500 ms apart), then asks for new delegations every 30 seconds. Each page is stored as it arrives, and a restart resumes after the highest stored id.
+- Rows are keyed on the TzKT operation id, so several delegations in one operation group are all kept.
+- `app/api` serves the stored rows.
 
+A database created by an earlier version has a `delegations` table without that id. The indexer renames it to `delegations_by_hash` and indexes the history again. Drop the old table once you no longer need it.
 
-### Using Go locally :
-- Using a local install of Go, you can execute the following commands :
+The indexer does not revisit rows it has stored, so a delegation from a block later dropped by a chain reorganisation stays in the table.
+
+## Run with Docker Compose
 
 ```bash
 cp .env.dist .env
 ```
 
-- Set up your Environement Variables, then :
+Fill in `.env`. Inside Compose, use `POSTGRES_HOST=postgres` and `POSTGRES_PORT=5432`.
 
 ```bash
-cd app/indexer
-go build . -o indexer
-./indexer
+docker compose up -d
 ```
+
+Compose starts the indexer and the API once PostgreSQL is healthy, and restarts the indexer if it fails. The first copy of the history takes a while; the API returns what is stored so far.
+
+`make run`, `make stop`, `make clean-logs` and `make nuke` wrap the Compose commands. `make install` overwrites `.env` with the template before building.
+
+## Run with Go
+
+Needs Go 1.20 or later and a reachable PostgreSQL. The programs read environment variables only, not `.env`, so export them first. Set `POSTGRES_HOST` to your database host. Run each program in its own terminal.
+
 ```bash
-cd app/api
-go build . -o api
-./api
+set -a; source .env; set +a
+cd app/indexer && go run .
 ```
 
-## Checklist :
+```bash
+set -a; source .env; set +a
+cd app/api && go run .
+```
 
-- [X] The service will poll the new delegations from this Tzkt API endpoint: https://api.tzkt.io/#operation/Operations_GetDelegations
-- [X] For each delegation, save the following information: sender's address, timestamp, amount, and block.
-- [X] Expose the collected data through a public API at the endpoint `/xtz/delegations`.
-    - [X] The expected response format is:
-    
-        ```json
-        {
-        "data": [ 
-            {
-                "timestamp": "2022-05-05T06:29:14Z",
-                "amount": "125896",
-                "delegator": "tz1a1SAaXRt9yoGMx29rh9FsBF4UzmvojdTL",
-                "block": "2338084"
-            },
-            {
-                "timestamp": "2021-05-07T14:48:07Z",
-                "amount": "9856354",
-                "delegator": "KT1JejNYjmQYh8yw95u5kfQDRuxJcaUPjUnf",
-                "block": "1461334"
-            }
-        ],
-        }
-        ```
-    
-    - [X] The sender’s address is the delegator.
-    - [X] The delegations must be listed most recent first.
-    - [X] The endpoint takes one optional query parameter `year` , which is specified in the format `YYYY` and will result in the data being filtered for that year only.
-- [ ] Ensure the service is production-ready, considering factors like performance, scalability, error handling, and reliability.
+## API
+
+`GET /xtz/delegations` returns all stored delegations, newest first. `?year=2019` limits them to one year. A `year` that is not four digits gets status 400, and a database error gets status 500.
+
+```bash
+curl "http://localhost:3000/xtz/delegations?year=2019"
+```
+
+```json
+{
+  "data": [
+    {
+      "timestamp": "2019-01-01T00:00:00Z",
+      "amount": 125896,
+      "delegator": "tz1...",
+      "block": 2338084
+    }
+  ]
+}
+```
+
+The values above are illustrative. `amount` is in mutez and `block` is the block level. Both are numbers. An empty result is `{}`.
+
+Limits of the current code: there is no pagination and failed operations are included.
+
+## Configuration
+
+| Variable | Use |
+|---|---|
+| `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD` | Required by both programs |
+| `API_PORT` | API port, default 3000 when run with Go; set it for Compose |
+| `PGA_PORT`, `PGA_USERNAME`, `PGA_PASSWORD` | pgAdmin in Compose (username is an email address) |
+
+`.env.dist` also lists `AIR_MODE`, `POSTGRES_DROP` and `HSR_*`, which nothing active uses. Both programs print the database URL with the password masked.
+
+## Project structure
+
+| Path | Contents |
+|---|---|
+| `app/indexer/` | TzKT importer |
+| `app/api/` | Fiber API |
+| `docker-compose.yaml`, `Dockerfile.*` | PostgreSQL, pgAdmin, indexer, API |
+| `postman/collection.json` | Example requests |
+
+## Tests
+
+```bash
+cd app/api && go test ./...
+cd ../indexer && go test ./...
+```
+
+The indexer tests that need PostgreSQL are skipped unless `TEST_DATABASE_URL` points to a database. They drop and recreate a schema named `indexer_test` in it. CI runs them against a temporary PostgreSQL, builds the Docker images and checks that the Compose database becomes healthy.
