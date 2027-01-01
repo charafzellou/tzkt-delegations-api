@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"net"
+	"net/url"
 	"os"
 	"regexp"
 	"time"
@@ -120,14 +122,16 @@ func streamDelegations(db *sql.DB, requested_year string) ([]DelegationApi, erro
 
 func connectDatabase() *sql.DB {
 	// Connect to the Postgres database
-	postgresUrl := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable",
-		pg_user,
-		pg_password,
-		pg_host,
-		pg_port,
-		pg_db)
-	fmt.Printf("postgresUrl: %s\n", postgresUrl)
-	db, err := sql.Open("postgres", postgresUrl)
+	// url.URL escapes the credentials, so a parse error cannot echo them
+	postgresUrl := url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(pg_user, pg_password),
+		Host:     net.JoinHostPort(pg_host, pg_port),
+		Path:     "/" + pg_db,
+		RawQuery: "sslmode=disable",
+	}
+	fmt.Printf("postgresUrl: %s\n", postgresUrl.Redacted())
+	db, err := sql.Open("postgres", postgresUrl.String())
 	if err != nil {
 		log.Fatal(err)
 	}
