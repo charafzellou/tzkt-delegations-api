@@ -30,7 +30,7 @@ docker compose up -d
 
 Compose starts the indexer and the API once PostgreSQL is healthy, and restarts the indexer if it fails. The first copy of the history takes a while; the API returns what is stored so far.
 
-`make run`, `make stop`, `make clean-logs` and `make nuke` wrap the Compose commands. `make install` overwrites `.env` with the template before building.
+`make run` and `make stop` wrap the Compose commands, `make clean-logs` deletes the log files and `make nuke` removes the containers. `nuke` does not remove the built images. `make install` overwrites `.env` with the template before building.
 
 ## Run with Go
 
